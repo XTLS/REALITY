@@ -125,7 +125,21 @@ func (c *Conn) makeClientHello() (*clientHelloMsg, *keySharePrivateKeys, *echCli
 	}
 
 	var keyShareKeys *keySharePrivateKeys
-	if maxVersion >= VersionTLS13 {
+	// [CLIENT STACK] SECTION: prepare the ClientHello and key shares before ECH and PSK
+	stack := c.clientStack()
+	if config.ClientStack != nil && stack == nil {
+		return nil, nil, nil, errors.New("tls: ClientStack requires a configured stream TLS client stack")
+	}
+	if stack != nil {
+		keyShareKeys, err = stack.prepareHello(c, hello)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+	}
+	// [CLIENT STACK] SECTION END
+	// [CLIENT STACK] SECTION: retain default key generation for the default stack
+	if maxVersion >= VersionTLS13 && stack == nil {
+		// [CLIENT STACK] SECTION END
 		// Reset the list of ciphers when the client only supports TLS 1.3.
 		if minVersion >= VersionTLS13 {
 			hello.cipherSuites = nil
@@ -183,7 +197,9 @@ func (c *Conn) makeClientHello() (*clientHelloMsg, *keySharePrivateKeys, *echCli
 		if err != nil {
 			return nil, nil, nil, err
 		}
-		echConfig, echPK, kdf, aead := pickECHConfig(echConfigs)
+		// [CLIENT STACK] SECTION: choose an ECH config using the stack's HPKE capabilities
+		echConfig, echPK, kdf, aead := pickECHConfig(echConfigs, stack)
+		// [CLIENT STACK] SECTION END
 		if echConfig == nil {
 			return nil, nil, nil, errors.New("tls: EncryptedClientHelloConfigList contains no valid configs")
 		}
@@ -229,6 +245,11 @@ func (c *Conn) clientHandshake(ctx context.Context) (err error) {
 	c.didResume = false
 	c.curveID = 0
 
+	// [CLIENT STACK] SECTION: release the stack's ephemeral private keys on handshake exit
+	if c.clientStack() != nil {
+		defer func() { c.stackState.initialKeys = nil }()
+	}
+	// [CLIENT STACK] SECTION END
 	hello, keyShareKeys, ech, err := c.makeClientHello()
 	if err != nil {
 		return err
@@ -258,6 +279,11 @@ func (c *Conn) clientHandshake(ctx context.Context) (err error) {
 		// Split hello into inner and outer
 		ech.innerHello = hello.clone()
 
+		// [CLIENT STACK] SECTION: select the outer hello parameters before HPKE
+		if stack := c.clientStack(); stack != nil && stack.prepareECHOuter != nil {
+			stack.prepareECHOuter(c, hello)
+		}
+		// [CLIENT STACK] SECTION END
 		// Overwrite the server name in the outer hello with the public facing
 		// name.
 		hello.serverName = string(ech.config.PublicName)
@@ -268,9 +294,7 @@ func (c *Conn) clientHandshake(ctx context.Context) (err error) {
 			return errors.New("tls: short read from Rand: " + err.Error())
 		}
 
-		// NOTE: we don't do PSK GREASE, in line with boringssl, it's meant to
-		// work around _possibly_ broken middleboxes, but there is little-to-no
-		// evidence that this is actually a problem.
+		// The outer ClientHello does not include a GREASE PSK.
 
 		if err := computeAndUpdateOuterECHExtension(hello, ech.innerHello, ech, true); err != nil {
 			return err
@@ -361,7 +385,11 @@ func (c *Conn) loadSession(hello *clientHelloMsg) (
 
 	// ticketSupported is a TLS 1.2 extension (as TLS 1.3 replaced tickets with PSK
 	// identities) and ECH requires and forces TLS 1.3.
-	hello.ticketSupported = true && !echInner
+	// [CLIENT STACK] SECTION: a stack controls whether to offer the TLS 1.2 ticket extension
+	if hello.wire == nil {
+		hello.ticketSupported = true && !echInner
+	}
+	// [CLIENT STACK] SECTION END
 
 	if hello.supportedVersions[0] == VersionTLS13 {
 		// Require DHE on resumption as it guarantees forward secrecy against
@@ -509,6 +537,11 @@ func (c *Conn) pickTLSVersion(serverHello *serverHelloMsg) error {
 		peerVersion = serverHello.supportedVersion
 	}
 
+	// [CLIENT STACK] SECTION: select the peer version using the stack's legacy version rules
+	if stack := c.clientStack(); stack != nil && stack.peerVersion != nil {
+		peerVersion = stack.peerVersion(serverHello)
+	}
+	// [CLIENT STACK] SECTION END
 	vers, ok := c.config.mutualVersion(roleClient, c.quic != nil, []uint16{peerVersion})
 	if !ok {
 		c.sendAlert(alertProtocolVersion)
@@ -909,7 +942,9 @@ func (hs *clientHandshakeState) processServerHello() (bool, error) {
 	}
 
 	if err := checkALPN(hs.hello.alpnProtocols, hs.serverHello.alpnProtocol, false); err != nil {
-		c.sendAlert(alertUnsupportedExtension)
+		// [CLIENT STACK] SECTION: select the alert for a mismatched ALPN
+		c.sendAlert(c.clientAlert(clientAlertInvalidALPN, alertUnsupportedExtension))
+		// [CLIENT STACK] SECTION END
 		return false, err
 	}
 	c.clientProtocol = hs.serverHello.alpnProtocol

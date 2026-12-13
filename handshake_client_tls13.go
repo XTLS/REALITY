@@ -140,6 +140,15 @@ func (hs *clientHandshakeStateTLS13) handshake() error {
 	if err := hs.readServerFinished(); err != nil {
 		return err
 	}
+	// [CLIENT STACK] SECTION: send TLS application settings before client authentication
+	if stack := c.clientStack(); stack != nil && stack.clientExtensions != nil {
+		if msg := stack.clientExtensions(c); msg != nil {
+			if _, err := c.writeHandshakeRecord(msg, hs.transcript); err != nil {
+				return err
+			}
+		}
+	}
+	// [CLIENT STACK] SECTION END
 	if err := hs.sendClientCertificate(); err != nil {
 		return err
 	}
@@ -176,7 +185,9 @@ func (hs *clientHandshakeStateTLS13) checkServerHelloOrHRR() error {
 	}
 
 	if hs.serverHello.vers != VersionTLS12 {
-		c.sendAlert(alertIllegalParameter)
+		// [CLIENT STACK] SECTION: choose the alert for legacy ServerHello fields
+		c.sendAlert(c.clientAlert(clientAlertInvalidLegacyServerHello, alertIllegalParameter))
+		// [CLIENT STACK] SECTION END
 		return errors.New("tls: server sent an incorrect legacy version")
 	}
 
@@ -192,7 +203,9 @@ func (hs *clientHandshakeStateTLS13) checkServerHelloOrHRR() error {
 	}
 
 	if !bytes.Equal(hs.hello.sessionId, hs.serverHello.sessionId) {
-		c.sendAlert(alertIllegalParameter)
+		// [CLIENT STACK] SECTION: choose the alert for an invalid echoed session ID
+		c.sendAlert(c.clientAlert(clientAlertInvalidLegacyServerHello, alertIllegalParameter))
+		// [CLIENT STACK] SECTION END
 		return errors.New("tls: server did not echo the legacy session ID")
 	}
 
@@ -283,7 +296,9 @@ func (hs *clientHandshakeStateTLS13) processHelloRetryRequest() error {
 		if err := transcriptMsg(hs.serverHello, hs.echContext.innerTranscript); err != nil {
 			return err
 		}
-	} else if hs.serverHello.encryptedClientHello != nil {
+		// [CLIENT STACK] SECTION: accept a validated HRR response to ECH GREASE
+	} else if hs.serverHello.encryptedClientHello != nil && (hello.wire == nil || len(hello.encryptedClientHello) == 0) {
+		// [CLIENT STACK] SECTION END
 		// Unsolicited ECH extension should be rejected
 		c.sendAlert(alertUnsupportedExtension)
 		return errors.New("tls: unexpected encrypted client hello extension in serverHello")
@@ -334,6 +349,11 @@ func (hs *clientHandshakeStateTLS13) processHelloRetryRequest() error {
 		hello.keyShares = hello.keyShares[:1]
 	}
 
+	// [CLIENT STACK] SECTION: synchronize the retry before computing the new PSK binder
+	if stack := c.clientStack(); stack != nil && stack.retryHello != nil {
+		stack.retryHello(hs.hello, hello, hs.serverHello.selectedGroup != 0)
+	}
+	// [CLIENT STACK] SECTION END
 	if len(hello.pskIdentities) > 0 {
 		pskSuite := cipherSuiteTLS13ByID(hs.session.cipherSuite)
 		if pskSuite == nil {
@@ -428,7 +448,9 @@ func (hs *clientHandshakeStateTLS13) processServerHello() error {
 	}
 
 	if hs.serverHello.serverShare.group == 0 {
-		c.sendAlert(alertIllegalParameter)
+		// [CLIENT STACK] SECTION: choose the alert for a missing key share
+		c.sendAlert(c.clientAlert(clientAlertMissingKeyShare, alertIllegalParameter))
+		// [CLIENT STACK] SECTION END
 		return errors.New("tls: server did not send a key share")
 	}
 	if !slices.ContainsFunc(hs.hello.keyShares, func(ks keyShare) bool {
@@ -476,7 +498,13 @@ func (hs *clientHandshakeStateTLS13) establishHandshakeKeys() error {
 		c.sendAlert(alertInternalError)
 		return err
 	}
-	sharedKey, err := ke.clientSharedSecret(hs.keyShareKeys, hs.serverHello.serverShare.data)
+	// [CLIENT STACK] SECTION: use the matching private key for an independent initial share
+	keys := hs.keyShareKeys
+	if initialKey := c.stackState.initialKeys[hs.serverHello.serverShare.group]; !c.didHRR && initialKey != nil {
+		keys = initialKey
+	}
+	sharedKey, err := ke.clientSharedSecret(keys, hs.serverHello.serverShare.data)
+	// [CLIENT STACK] SECTION END
 	if err != nil {
 		c.sendAlert(alertIllegalParameter)
 		return errors.New("tls: invalid server key share")
@@ -539,7 +567,9 @@ func (hs *clientHandshakeStateTLS13) readServerParameters() error {
 		// does not specify how clients handle the selection of an incompatible protocol.
 		// RFC 9001 Section 8.1 specifies that QUIC clients send no_application_protocol
 		// in this case. Always sending no_application_protocol seems reasonable.
-		c.sendAlert(alertNoApplicationProtocol)
+		// [CLIENT STACK] SECTION: choose the alert for a mismatched ALPN
+		c.sendAlert(c.clientAlert(clientAlertInvalidALPN, alertNoApplicationProtocol))
+		// [CLIENT STACK] SECTION END
 		return err
 	}
 	c.clientProtocol = encryptedExtensions.alpnProtocol
@@ -620,6 +650,16 @@ func (hs *clientHandshakeStateTLS13) readServerCertificate() error {
 		}
 	}
 
+	// [CLIENT STACK] SECTION: decompress the certificate after hashing the wire message
+	if compressed, ok := msg.(*clientStackMessage); ok {
+		cert, code, err := c.clientStack().decodeCertificate(*compressed)
+		if err != nil {
+			c.sendAlert(code)
+			return err
+		}
+		msg = cert
+	}
+	// [CLIENT STACK] SECTION END
 	certMsg, ok := msg.(*certificateMsgTLS13)
 	if !ok {
 		c.sendAlert(alertUnexpectedMessage)
@@ -654,7 +694,14 @@ func (hs *clientHandshakeStateTLS13) readServerCertificate() error {
 	// See RFC 8446, Section 4.4.3.
 	// We don't use hs.hello.supportedSignatureAlgorithms because it might
 	// include PKCS#1 v1.5 and SHA-1 if the ClientHello also supported TLS 1.2.
-	if !isSupportedSignatureAlgorithm(certVerify.signatureAlgorithm, supportedSignatureAlgorithms(c.vers, c.vers)) ||
+	// [CLIENT STACK] SECTION: require a signature scheme advertised by the selected stack
+	serverSignatureAlgorithms := supportedSignatureAlgorithms(c.vers, c.vers)
+	if hs.hello.wire != nil && !slices.Contains(hs.hello.supportedSignatureAlgorithms, certVerify.signatureAlgorithm) {
+		c.sendAlert(alertIllegalParameter)
+		return errors.New("tls: server used an unadvertised signature algorithm")
+	}
+	if !isSupportedSignatureAlgorithm(certVerify.signatureAlgorithm, serverSignatureAlgorithms) ||
+		// [CLIENT STACK] SECTION END
 		!isSupportedSignatureAlgorithm(certVerify.signatureAlgorithm, signatureSchemesForPublicKey(c.vers, c.peerCertificates[0].PublicKey)) {
 		c.sendAlert(alertIllegalParameter)
 		return errors.New("tls: certificate used with invalid signature algorithm")
