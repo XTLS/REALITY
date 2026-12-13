@@ -150,7 +150,6 @@ func parseECHConfigList(data []byte) ([]EchConfig, error) {
 }
 
 // [CLIENT STACK] SECTION: allow a stack to select supported ECH suites
-// https://boringssl.googlesource.com/boringssl/+/7968531b8f882e3ab4c38fac8d8674231f40442e/ssl/encrypted_client_hello.cc#622 (select_ech_cipher_suite)
 func pickECHConfig(list []EchConfig, stack *ClientStack) (*EchConfig, hpke.PublicKey, hpke.KDF, hpke.AEAD) {
 	for _, ec := range list {
 		// [CLIENT STACK] SECTION END
@@ -180,7 +179,6 @@ func pickECHConfig(list []EchConfig, stack *ClientStack) (*EchConfig, hpke.Publi
 			continue
 		}
 		// [CLIENT STACK] SECTION: apply the stack's KEM, KDF and AEAD preferences
-		// https://boringssl.googlesource.com/boringssl/+/7968531b8f882e3ab4c38fac8d8674231f40442e/ssl/encrypted_client_hello.cc#653 (ssl_select_ech_config)
 		suites := ec.SymmetricCipherSuite
 		if stack != nil && stack.echSuites != nil {
 			suites = stack.echSuites(ec)
@@ -386,11 +384,7 @@ func decodeInnerClientHello(outer *clientHelloMsg, encoded []byte) (*clientHello
 
 	hasTLS13 := false
 	for _, v := range inner.supportedVersions {
-		// Skip GREASE values (values of the form 0x?A0A).
-		// GREASE (Generate Random Extensions And Sustain Extensibility) is a mechanism used by
-		// browsers like Chrome to ensure TLS implementations correctly ignore unknown values.
-		// GREASE values follow a specific pattern: 0x?A0A, where ? can be any hex digit.
-		// These values should be ignored when processing supported TLS versions.
+		// Ignore GREASE values when checking supported TLS versions (RFC 8701).
 		if v&0x0F0F == 0x0A0A && v&0xff == v>>8 {
 			continue
 		}

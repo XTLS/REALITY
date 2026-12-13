@@ -106,7 +106,6 @@ type clientHelloMsg struct {
 }
 
 // [CLIENT STACK] SECTION: let a stack control wire fields and ECH compression
-// https://boringssl.googlesource.com/boringssl/+/7968531b8f882e3ab4c38fac8d8674231f40442e/ssl/extensions.cc#4381 (ssl_add_clienthello_tlsext_inner)
 func (m *clientHelloMsg) marshalMsg(encodeInner bool) ([]byte, error) {
 	echInner := encodeInner
 	if m.wire != nil {
@@ -334,7 +333,6 @@ func (m *clientHelloMsg) marshalMsg(encodeInner bool) ([]byte, error) {
 	}
 	// [CLIENT STACK] SECTION: ECH GREASE still permits a real resumption PSK
 	// pre_shared_key must be the last extension
-	// https://boringssl.googlesource.com/boringssl/+/7968531b8f882e3ab4c38fac8d8674231f40442e/ssl/extensions.cc#1972 (should_offer_psk)
 	if len(m.pskIdentities) > 0 && (m.wire != nil || echInner || len(m.encryptedClientHello) == 0 || bytes.Equal(m.encryptedClientHello, []byte{byte(innerECHExt)})) {
 		// [CLIENT STACK] SECTION END
 		// RFC 8446, Section 4.2.11
@@ -363,7 +361,6 @@ func (m *clientHelloMsg) marshalMsg(encodeInner bool) ([]byte, error) {
 	}
 
 	// [CLIENT STACK] SECTION: order and optionally compress the stack's extensions
-	// https://boringssl.googlesource.com/boringssl/+/7968531b8f882e3ab4c38fac8d8674231f40442e/ssl/extensions.cc#4489 (ssl_add_clienthello_tlsext)
 	if m.wire != nil {
 		extBytes, err = marshalClientStackExtensions(m, extBytes, encodeInner)
 		if err != nil {
@@ -378,7 +375,6 @@ func (m *clientHelloMsg) marshalMsg(encodeInner bool) ([]byte, error) {
 		addBytesWithLength(b, m.random, 32)
 		b.AddUint8LengthPrefixed(func(b *cryptobyte.Builder) {
 			// [CLIENT STACK] SECTION: only the encoded inner omits the session ID
-			// https://boringssl.googlesource.com/boringssl/+/7968531b8f882e3ab4c38fac8d8674231f40442e/ssl/handshake_client.cc#138 (ssl_write_client_hello_without_extensions)
 			if !encodeInner {
 				b.AddBytes(m.sessionId)
 			}
@@ -717,7 +713,6 @@ func (m *clientHelloMsg) originalBytes() []byte {
 func (m *clientHelloMsg) clone() *clientHelloMsg {
 	return &clientHelloMsg{
 		// [CLIENT STACK] SECTION: share the handshake's immutable GREASE and extension order
-		// https://boringssl.googlesource.com/boringssl/+/7968531b8f882e3ab4c38fac8d8674231f40442e/ssl/extensions.cc#4333 (ssl_setup_extension_permutation)
 		wire: m.wire,
 		// [CLIENT STACK] SECTION END
 		original:                         slices.Clone(m.original),

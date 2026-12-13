@@ -30,14 +30,18 @@ func Chrome159() *ClientStack {
 		peerVersion:       chrome159PeerVersion,
 		handshakeLimit:    chrome159HandshakeLimit,
 		decodeCertificate: chrome159DecodeCertificate,
-		clientExtensions:  func(c *Conn) handshakeMessage { return c.stackState.encryptedExtensions },
-		selectAlert:       chrome159Alert,
-		closeAfterAlert:   chrome159CloseAfterAlert,
+		// https://boringssl.googlesource.com/boringssl/+/7968531b8f882e3ab4c38fac8d8674231f40442e/ssl/s3_both.cc#93 (tls_add_message)
+		clientExtensions: func(c *Conn) handshakeMessage { return c.stackState.encryptedExtensions },
+		selectAlert:      chrome159Alert,
+		closeAfterAlert:  chrome159CloseAfterAlert,
 		// Chromium Disconnect closes the underlying stream without SSL_shutdown.
 		// https://chromium.googlesource.com/chromium/src/+/refs/tags/159.0.8154.59/net/socket/ssl_client_socket_impl.cc#397 (SSLClientSocketImpl::Disconnect)
 		close: func(c *Conn) error { return c.conn.Close() },
 		// https://boringssl.googlesource.com/boringssl/+/7968531b8f882e3ab4c38fac8d8674231f40442e/ssl/tls13_both.cc#38 (kMaxKeyUpdates, tls13_receive_key_update)
-		deferKeyUpdate:     true,
+		// https://boringssl.googlesource.com/boringssl/+/7968531b8f882e3ab4c38fac8d8674231f40442e/ssl/s3_pkt.cc#167 (do_tls_write)
+		// https://boringssl.googlesource.com/boringssl/+/7968531b8f882e3ab4c38fac8d8674231f40442e/ssl/tls13_both.cc#680 (tls13_add_key_update, tls13_receive_key_update)
+		deferKeyUpdate: true,
+		// https://boringssl.googlesource.com/boringssl/+/7968531b8f882e3ab4c38fac8d8674231f40442e/ssl/tls13_both.cc#740 (tls13_post_handshake)
 		postHandshakeLimit: 32,
 	}
 }
@@ -52,6 +56,8 @@ const (
 	chrome159MaxCertList = 100 * 1024
 )
 
+// https://chromium.googlesource.com/chromium/src/+/refs/tags/159.0.8154.59/net/socket/ssl_client_socket_impl.cc#678 (SSLClientSocketImpl::Init)
+// https://chromium.googlesource.com/chromium/src/+/refs/tags/159.0.8154.59/net/socket/ssl_client_socket_impl.cc#846 (SSL_set_shed_handshake_config)
 func chrome159PrepareHello(c *Conn, hello *clientHelloMsg) (*keySharePrivateKeys, error) {
 	if fips140tls.Required() {
 		return nil, errors.New("tls: Chrome159 is unavailable in FIPS 140-only mode")
@@ -69,6 +75,7 @@ func chrome159PrepareHello(c *Conn, hello *clientHelloMsg) (*keySharePrivateKeys
 		PSSWithSHA512, PKCS1WithSHA512,
 	}
 	// https://boringssl.googlesource.com/boringssl/+/7968531b8f882e3ab4c38fac8d8674231f40442e/ssl/extensions.cc#338 (tls12_add_verify_sigalgs)
+	// https://boringssl.googlesource.com/boringssl/+/7968531b8f882e3ab4c38fac8d8674231f40442e/ssl/extensions.cc#352 (tls12_check_peer_sigalg)
 	if maxVersion >= VersionTLS13 {
 		hello.supportedSignatureAlgorithms = slices.Insert(hello.supportedSignatureAlgorithms, 0, MLDSA44, MLDSA65, MLDSA87)
 	}
@@ -111,6 +118,7 @@ func chrome159PrepareHello(c *Conn, hello *clientHelloMsg) (*keySharePrivateKeys
 
 		// BoringSSL generates distinct X25519 keys for the two shares.
 		// https://boringssl.googlesource.com/boringssl/+/7968531b8f882e3ab4c38fac8d8674231f40442e/ssl/extensions.cc#2396 (ssl_setup_key_shares)
+		// https://boringssl.googlesource.com/boringssl/+/7968531b8f882e3ab4c38fac8d8674231f40442e/ssl/extensions.cc#2483 (ssl_setup_key_shares)
 		// https://boringssl.googlesource.com/boringssl/+/7968531b8f882e3ab4c38fac8d8674231f40442e/ssl/ssl_key_share.cc#196 (X25519MLKEM768KeyShare::Generate)
 		groups := hello.supportedCurves[:1]
 		if groups[0] == X25519MLKEM768 && slices.Contains(hello.supportedCurves, X25519) {
@@ -152,6 +160,7 @@ func chrome159PrepareHello(c *Conn, hello *clientHelloMsg) (*keySharePrivateKeys
 
 func chrome159Legacy(c *Conn, hello *clientHelloMsg, enabled bool) {
 	// https://boringssl.googlesource.com/boringssl/+/7968531b8f882e3ab4c38fac8d8674231f40442e/ssl/extensions.cc#697 (ext_ri_add_clienthello, ext_ems_add_clienthello, ext_ticket_add_clienthello, ext_ec_point_add_clienthello)
+	// https://boringssl.googlesource.com/boringssl/+/7968531b8f882e3ab4c38fac8d8674231f40442e/ssl/extensions.cc#939 (ext_ticket_add_clienthello)
 	hello.ticketSupported = enabled && !c.config.SessionTicketsDisabled
 	hello.secureRenegotiationSupported = enabled
 	hello.extendedMasterSecret = enabled
@@ -190,6 +199,7 @@ func chrome159Legacy(c *Conn, hello *clientHelloMsg, enabled bool) {
 func chrome159PrepareECHOuter(c *Conn, outer *clientHelloMsg) {
 	// https://boringssl.googlesource.com/boringssl/+/7968531b8f882e3ab4c38fac8d8674231f40442e/ssl/handshake_client.cc#86 (ssl_write_client_cipher_list)
 	// https://boringssl.googlesource.com/boringssl/+/7968531b8f882e3ab4c38fac8d8674231f40442e/ssl/extensions.cc#1989 (should_offer_psk, ext_pre_shared_key_add_clienthello)
+	// https://boringssl.googlesource.com/boringssl/+/7968531b8f882e3ab4c38fac8d8674231f40442e/ssl/extensions.cc#1972 (should_offer_psk)
 	outer.pskIdentities = nil
 	outer.pskBinders = nil
 	outer.encryptedClientHello = nil
@@ -199,6 +209,7 @@ func chrome159PrepareECHOuter(c *Conn, outer *clientHelloMsg) {
 	}
 }
 
+// https://boringssl.googlesource.com/boringssl/+/7968531b8f882e3ab4c38fac8d8674231f40442e/ssl/tls13_client.cc#364 (do_send_second_client_hello)
 func chrome159RetryHello(outer, inner *clientHelloMsg, selectedGroup bool) {
 	// Cookie and key_share are compressed against the same bytes in the outer hello.
 	// https://boringssl.googlesource.com/boringssl/+/7968531b8f882e3ab4c38fac8d8674231f40442e/ssl/extensions.cc#2701 (ext_cookie_add_clienthello)
@@ -206,6 +217,7 @@ func chrome159RetryHello(outer, inner *clientHelloMsg, selectedGroup bool) {
 	outer.wire.retryKeyShare = selectedGroup
 }
 
+// https://boringssl.googlesource.com/boringssl/+/7968531b8f882e3ab4c38fac8d8674231f40442e/ssl/encrypted_client_hello.cc#653 (ssl_select_ech_config)
 func chrome159ECHSuites(ec EchConfig) []EchCipher {
 	// https://boringssl.googlesource.com/boringssl/+/7968531b8f882e3ab4c38fac8d8674231f40442e/ssl/encrypted_client_hello.cc#622 (select_ech_cipher_suite, ssl_select_ech_config)
 	if ec.KemID != 0x0020 { // DHKEM(X25519, HKDF-SHA256)
@@ -239,6 +251,7 @@ func newChrome159Wire(random io.Reader, hello *clientHelloMsg, initial bool) (*c
 	// including the retry cookie. Its random relative order is stable for
 	// this handshake, including the outer, inner and retried ClientHellos.
 	// https://boringssl.googlesource.com/boringssl/+/7968531b8f882e3ab4c38fac8d8674231f40442e/ssl/extensions.cc#4077 (kExtensions, ssl_setup_extension_permutation)
+	// https://boringssl.googlesource.com/boringssl/+/7968531b8f882e3ab4c38fac8d8674231f40442e/ssl/extensions.cc#4333 (ssl_setup_extension_permutation)
 	w := &chrome159Wire{
 		order: []uint16{
 			extensionServerName, extensionEncryptedClientHello, extensionExtendedMasterSecret,
@@ -312,6 +325,8 @@ func (w *chrome159Wire) extensions(m *clientHelloMsg, base []rawExtension, encod
 	// https://boringssl.googlesource.com/boringssl/+/7968531b8f882e3ab4c38fac8d8674231f40442e/ssl/extensions.cc#2860 (ext_server_padding_add_clienthello)
 
 	// https://boringssl.googlesource.com/boringssl/+/7968531b8f882e3ab4c38fac8d8674231f40442e/ssl/extensions.cc#4381 (ssl_add_clienthello_tlsext_inner, ssl_add_clienthello_tlsext)
+	// https://boringssl.googlesource.com/boringssl/+/7968531b8f882e3ab4c38fac8d8674231f40442e/ssl/extensions.cc#4489 (ssl_add_clienthello_tlsext)
+	// https://boringssl.googlesource.com/boringssl/+/7968531b8f882e3ab4c38fac8d8674231f40442e/ssl/handshake_client.cc#138 (ssl_write_client_hello_without_extensions)
 	inner := bytes.Equal(m.encryptedClientHello, []byte{byte(innerECHExt)})
 	clear := make([]rawExtension, 0, len(base)+2)
 	shared := []rawExtension{{w.grease(2), nil}}
@@ -413,6 +428,7 @@ func chrome159PeerVersion(hello *serverHelloMsg) uint16 {
 	return hello.vers
 }
 
+// https://boringssl.googlesource.com/boringssl/+/7968531b8f882e3ab4c38fac8d8674231f40442e/ssl/s3_both.cc#408 (tls_get_message, tls_open_handshake)
 func chrome159HandshakeLimit(c *Conn) int {
 	// https://boringssl.googlesource.com/boringssl/+/7968531b8f882e3ab4c38fac8d8674231f40442e/ssl/handshake.cc#135 (ssl_max_handshake_message_len)
 	if c.isHandshakeComplete.Load() && c.vers < VersionTLS13 {
@@ -533,6 +549,7 @@ func chrome159ValidTrustAnchorID(id []byte) bool {
 	return componentStart
 }
 
+// https://boringssl.googlesource.com/boringssl/+/7968531b8f882e3ab4c38fac8d8674231f40442e/include/openssl/ssl3.h (SSL3_MT_COMPRESSED_CERTIFICATE)
 func chrome159DecodeCertificate(raw []byte) (*certificateMsgTLS13, alert, error) {
 	// https://boringssl.googlesource.com/boringssl/+/7968531b8f882e3ab4c38fac8d8674231f40442e/ssl/tls13_both.cc#111 (tls13_process_certificate)
 	// https://chromium.googlesource.com/chromium/src/+/refs/tags/159.0.8154.59/net/ssl/cert_compression.cc#18 (DecompressBrotliCert)

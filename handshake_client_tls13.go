@@ -141,7 +141,6 @@ func (hs *clientHandshakeStateTLS13) handshake() error {
 		return err
 	}
 	// [CLIENT STACK] SECTION: send TLS application settings before client authentication
-	// https://boringssl.googlesource.com/boringssl/+/7968531b8f882e3ab4c38fac8d8674231f40442e/ssl/tls13_client.cc#931 (do_send_client_encrypted_extensions)
 	if stack := c.clientStack(); stack != nil && stack.clientExtensions != nil {
 		if msg := stack.clientExtensions(c); msg != nil {
 			if _, err := c.writeHandshakeRecord(msg, hs.transcript); err != nil {
@@ -187,7 +186,6 @@ func (hs *clientHandshakeStateTLS13) checkServerHelloOrHRR() error {
 
 	if hs.serverHello.vers != VersionTLS12 {
 		// [CLIENT STACK] SECTION: choose the alert for legacy ServerHello fields
-		// https://boringssl.googlesource.com/boringssl/+/7968531b8f882e3ab4c38fac8d8674231f40442e/ssl/tls13_client.cc#108 (parse_server_hello_tls13)
 		c.sendAlert(c.clientAlert(clientAlertInvalidLegacyServerHello, alertIllegalParameter))
 		// [CLIENT STACK] SECTION END
 		return errors.New("tls: server sent an incorrect legacy version")
@@ -206,7 +204,6 @@ func (hs *clientHandshakeStateTLS13) checkServerHelloOrHRR() error {
 
 	if !bytes.Equal(hs.hello.sessionId, hs.serverHello.sessionId) {
 		// [CLIENT STACK] SECTION: choose the alert for an invalid echoed session ID
-		// https://boringssl.googlesource.com/boringssl/+/7968531b8f882e3ab4c38fac8d8674231f40442e/ssl/tls13_client.cc#108 (parse_server_hello_tls13)
 		c.sendAlert(c.clientAlert(clientAlertInvalidLegacyServerHello, alertIllegalParameter))
 		// [CLIENT STACK] SECTION END
 		return errors.New("tls: server did not echo the legacy session ID")
@@ -300,7 +297,6 @@ func (hs *clientHandshakeStateTLS13) processHelloRetryRequest() error {
 			return err
 		}
 		// [CLIENT STACK] SECTION: accept a validated HRR response to ECH GREASE
-		// https://boringssl.googlesource.com/boringssl/+/7968531b8f882e3ab4c38fac8d8674231f40442e/ssl/tls13_client.cc#142 (check_ech_confirmation)
 	} else if hs.serverHello.encryptedClientHello != nil && (hello.wire == nil || len(hello.encryptedClientHello) == 0) {
 		// [CLIENT STACK] SECTION END
 		// Unsolicited ECH extension should be rejected
@@ -354,7 +350,6 @@ func (hs *clientHandshakeStateTLS13) processHelloRetryRequest() error {
 	}
 
 	// [CLIENT STACK] SECTION: synchronize the retry before computing the new PSK binder
-	// https://boringssl.googlesource.com/boringssl/+/7968531b8f882e3ab4c38fac8d8674231f40442e/ssl/tls13_client.cc#364 (do_send_second_client_hello)
 	if stack := c.clientStack(); stack != nil && stack.retryHello != nil {
 		stack.retryHello(hs.hello, hello, hs.serverHello.selectedGroup != 0)
 	}
@@ -454,7 +449,6 @@ func (hs *clientHandshakeStateTLS13) processServerHello() error {
 
 	if hs.serverHello.serverShare.group == 0 {
 		// [CLIENT STACK] SECTION: choose the alert for a missing key share
-		// https://boringssl.googlesource.com/boringssl/+/7968531b8f882e3ab4c38fac8d8674231f40442e/ssl/tls13_client.cc#533 (do_read_server_hello)
 		c.sendAlert(c.clientAlert(clientAlertMissingKeyShare, alertIllegalParameter))
 		// [CLIENT STACK] SECTION END
 		return errors.New("tls: server did not send a key share")
@@ -505,7 +499,6 @@ func (hs *clientHandshakeStateTLS13) establishHandshakeKeys() error {
 		return err
 	}
 	// [CLIENT STACK] SECTION: use the matching private key for an independent initial share
-	// https://boringssl.googlesource.com/boringssl/+/7968531b8f882e3ab4c38fac8d8674231f40442e/ssl/extensions.cc#2483 (ssl_setup_key_shares)
 	keys := hs.keyShareKeys
 	if initialKey := c.stackState.initialKeys[hs.serverHello.serverShare.group]; !c.didHRR && initialKey != nil {
 		keys = initialKey
@@ -575,7 +568,6 @@ func (hs *clientHandshakeStateTLS13) readServerParameters() error {
 		// RFC 9001 Section 8.1 specifies that QUIC clients send no_application_protocol
 		// in this case. Always sending no_application_protocol seems reasonable.
 		// [CLIENT STACK] SECTION: choose the alert for a mismatched ALPN
-		// https://boringssl.googlesource.com/boringssl/+/7968531b8f882e3ab4c38fac8d8674231f40442e/ssl/extensions.cc#1404 (ext_alpn_parse_serverhello)
 		c.sendAlert(c.clientAlert(clientAlertInvalidALPN, alertNoApplicationProtocol))
 		// [CLIENT STACK] SECTION END
 		return err
@@ -659,7 +651,6 @@ func (hs *clientHandshakeStateTLS13) readServerCertificate() error {
 	}
 
 	// [CLIENT STACK] SECTION: decompress the certificate after hashing the wire message
-	// https://boringssl.googlesource.com/boringssl/+/7968531b8f882e3ab4c38fac8d8674231f40442e/ssl/tls13_both.cc#111 (tls13_process_certificate)
 	if compressed, ok := msg.(*clientStackMessage); ok {
 		cert, code, err := c.clientStack().decodeCertificate(*compressed)
 		if err != nil {
@@ -704,7 +695,6 @@ func (hs *clientHandshakeStateTLS13) readServerCertificate() error {
 	// We don't use hs.hello.supportedSignatureAlgorithms because it might
 	// include PKCS#1 v1.5 and SHA-1 if the ClientHello also supported TLS 1.2.
 	// [CLIENT STACK] SECTION: require a signature scheme advertised by the selected stack
-	// https://boringssl.googlesource.com/boringssl/+/7968531b8f882e3ab4c38fac8d8674231f40442e/ssl/extensions.cc#352 (tls12_check_peer_sigalg)
 	serverSignatureAlgorithms := supportedSignatureAlgorithms(c.vers, c.vers)
 	if hs.hello.wire != nil && !slices.Contains(hs.hello.supportedSignatureAlgorithms, certVerify.signatureAlgorithm) {
 		c.sendAlert(alertIllegalParameter)

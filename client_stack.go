@@ -113,7 +113,7 @@ func (c *Conn) flushClientKeyUpdateLocked() error {
 	return nil
 }
 
-// https://boringssl.googlesource.com/boringssl/+/7968531b8f882e3ab4c38fac8d8674231f40442e/include/openssl/ssl3.h (SSL3_MT_COMPRESSED_CERTIFICATE)
+// CompressedCertificate is defined in RFC 8879, Section 4.
 const typeCompressedCertificate = 25
 
 type clientStackMessage []byte
