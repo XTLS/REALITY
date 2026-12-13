@@ -98,11 +98,25 @@ type clientHelloMsg struct {
 	pskBinders                       [][]byte
 	quicTransportParameters          []byte
 	encryptedClientHello             []byte
+	// [CLIENT STACK] SECTION: carry the optional hello serializer through retries and ECH
+	wire *clientHelloWire
+	// [CLIENT STACK] SECTION END
 	// extensions are only populated on the server-side of a handshake
 	extensions []uint16
 }
 
-func (m *clientHelloMsg) marshalMsg(echInner bool) ([]byte, error) {
+// [CLIENT STACK] SECTION: let a stack control wire fields and ECH compression
+// https://boringssl.googlesource.com/boringssl/+/7968531b8f882e3ab4c38fac8d8674231f40442e/ssl/extensions.cc#4381 (ssl_add_clienthello_tlsext_inner)
+func (m *clientHelloMsg) marshalMsg(encodeInner bool) ([]byte, error) {
+	echInner := encodeInner
+	if m.wire != nil {
+		wireHello := *m
+		m = &wireHello
+		m.wire.fields(m)
+		// Build full extension bodies for the stack serializer to order and compress.
+		echInner = false
+	}
+	// [CLIENT STACK] SECTION END
 	var exts cryptobyte.Builder
 	if len(m.serverName) > 0 {
 		// RFC 6066, Section 3
@@ -318,8 +332,11 @@ func (m *clientHelloMsg) marshalMsg(echInner bool) ([]byte, error) {
 			})
 		})
 	}
-    // pre_shared_key must be the last extension
-	if len(m.pskIdentities) > 0 && (echInner || len(m.encryptedClientHello) == 0 || bytes.Equal(m.encryptedClientHello, []byte{byte(innerECHExt)})) {
+	// [CLIENT STACK] SECTION: ECH GREASE still permits a real resumption PSK
+	// pre_shared_key must be the last extension
+	// https://boringssl.googlesource.com/boringssl/+/7968531b8f882e3ab4c38fac8d8674231f40442e/ssl/extensions.cc#1972 (should_offer_psk)
+	if len(m.pskIdentities) > 0 && (m.wire != nil || echInner || len(m.encryptedClientHello) == 0 || bytes.Equal(m.encryptedClientHello, []byte{byte(innerECHExt)})) {
+		// [CLIENT STACK] SECTION END
 		// RFC 8446, Section 4.2.11
 		exts.AddUint16(extensionPreSharedKey)
 		exts.AddUint16LengthPrefixed(func(exts *cryptobyte.Builder) {
@@ -345,15 +362,27 @@ func (m *clientHelloMsg) marshalMsg(echInner bool) ([]byte, error) {
 		return nil, err
 	}
 
+	// [CLIENT STACK] SECTION: order and optionally compress the stack's extensions
+	// https://boringssl.googlesource.com/boringssl/+/7968531b8f882e3ab4c38fac8d8674231f40442e/ssl/extensions.cc#4489 (ssl_add_clienthello_tlsext)
+	if m.wire != nil {
+		extBytes, err = marshalClientStackExtensions(m, extBytes, encodeInner)
+		if err != nil {
+			return nil, err
+		}
+	}
+	// [CLIENT STACK] SECTION END
 	var b cryptobyte.Builder
 	b.AddUint8(typeClientHello)
 	b.AddUint24LengthPrefixed(func(b *cryptobyte.Builder) {
 		b.AddUint16(m.vers)
 		addBytesWithLength(b, m.random, 32)
 		b.AddUint8LengthPrefixed(func(b *cryptobyte.Builder) {
-			if !echInner {
+			// [CLIENT STACK] SECTION: only the encoded inner omits the session ID
+			// https://boringssl.googlesource.com/boringssl/+/7968531b8f882e3ab4c38fac8d8674231f40442e/ssl/handshake_client.cc#138 (ssl_write_client_hello_without_extensions)
+			if !encodeInner {
 				b.AddBytes(m.sessionId)
 			}
+			// [CLIENT STACK] SECTION END
 		})
 		b.AddUint16LengthPrefixed(func(b *cryptobyte.Builder) {
 			for _, suite := range m.cipherSuites {
@@ -687,6 +716,10 @@ func (m *clientHelloMsg) originalBytes() []byte {
 
 func (m *clientHelloMsg) clone() *clientHelloMsg {
 	return &clientHelloMsg{
+		// [CLIENT STACK] SECTION: share the handshake's immutable GREASE and extension order
+		// https://boringssl.googlesource.com/boringssl/+/7968531b8f882e3ab4c38fac8d8674231f40442e/ssl/extensions.cc#4333 (ssl_setup_extension_permutation)
+		wire: m.wire,
+		// [CLIENT STACK] SECTION END
 		original:                         slices.Clone(m.original),
 		vers:                             m.vers,
 		random:                           slices.Clone(m.random),

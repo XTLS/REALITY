@@ -586,6 +586,10 @@ type LimitFallback struct {
 // modified. A Config may be reused; the tls package will also not
 // modify it.
 type Config struct {
+	// [CLIENT STACK] SECTION: select an optional TLS client stack
+	// ClientStack selects the client TLS stack. Nil uses the default stack.
+	ClientStack *ClientStack
+	// [CLIENT STACK] SECTION END
 	DialContext func(ctx context.Context, network, address string) (net.Conn, error)
 
 	Show bool
@@ -1044,6 +1048,9 @@ func (c *Config) Clone() *Config {
 	c.mutex.RLock()
 	defer c.mutex.RUnlock()
 	return &Config{
+		// [CLIENT STACK] SECTION: preserve the immutable stack when cloning
+		ClientStack: c.ClientStack,
+		// [CLIENT STACK] SECTION END
 		// [REALITY] SECTION: define var
 		DialContext:           c.DialContext,
 		Show:                  c.Show,

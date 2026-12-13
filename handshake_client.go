@@ -125,7 +125,22 @@ func (c *Conn) makeClientHello() (*clientHelloMsg, *keySharePrivateKeys, *echCli
 	}
 
 	var keyShareKeys *keySharePrivateKeys
-	if maxVersion >= VersionTLS13 {
+	// [CLIENT STACK] SECTION: prepare the ClientHello and key shares before ECH and PSK
+	// https://chromium.googlesource.com/chromium/src/+/refs/tags/159.0.8154.59/net/socket/ssl_client_socket_impl.cc#678 (SSLClientSocketImpl::Init)
+	stack := c.clientStack()
+	if config.ClientStack != nil && stack == nil {
+		return nil, nil, nil, errors.New("tls: ClientStack requires a configured stream TLS client stack")
+	}
+	if stack != nil {
+		keyShareKeys, err = stack.prepareHello(c, hello)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+	}
+	// [CLIENT STACK] SECTION END
+	// [CLIENT STACK] SECTION: retain default key generation for the default stack
+	if maxVersion >= VersionTLS13 && stack == nil {
+		// [CLIENT STACK] SECTION END
 		// Reset the list of ciphers when the client only supports TLS 1.3.
 		if minVersion >= VersionTLS13 {
 			hello.cipherSuites = nil
@@ -183,7 +198,10 @@ func (c *Conn) makeClientHello() (*clientHelloMsg, *keySharePrivateKeys, *echCli
 		if err != nil {
 			return nil, nil, nil, err
 		}
-		echConfig, echPK, kdf, aead := pickECHConfig(echConfigs)
+		// [CLIENT STACK] SECTION: choose an ECH config using the stack's HPKE capabilities
+		// https://boringssl.googlesource.com/boringssl/+/7968531b8f882e3ab4c38fac8d8674231f40442e/ssl/encrypted_client_hello.cc#653 (ssl_select_ech_config)
+		echConfig, echPK, kdf, aead := pickECHConfig(echConfigs, stack)
+		// [CLIENT STACK] SECTION END
 		if echConfig == nil {
 			return nil, nil, nil, errors.New("tls: EncryptedClientHelloConfigList contains no valid configs")
 		}
@@ -229,6 +247,12 @@ func (c *Conn) clientHandshake(ctx context.Context) (err error) {
 	c.didResume = false
 	c.curveID = 0
 
+	// [CLIENT STACK] SECTION: release the stack's ephemeral private keys on handshake exit
+	// https://chromium.googlesource.com/chromium/src/+/refs/tags/159.0.8154.59/net/socket/ssl_client_socket_impl.cc#846 (SSL_set_shed_handshake_config)
+	if c.clientStack() != nil {
+		defer func() { c.stackState.initialKeys = nil }()
+	}
+	// [CLIENT STACK] SECTION END
 	hello, keyShareKeys, ech, err := c.makeClientHello()
 	if err != nil {
 		return err
@@ -258,6 +282,12 @@ func (c *Conn) clientHandshake(ctx context.Context) (err error) {
 		// Split hello into inner and outer
 		ech.innerHello = hello.clone()
 
+		// [CLIENT STACK] SECTION: select the outer hello parameters before HPKE
+		// https://boringssl.googlesource.com/boringssl/+/7968531b8f882e3ab4c38fac8d8674231f40442e/ssl/handshake_client.cc#86 (ssl_write_client_cipher_list)
+		if stack := c.clientStack(); stack != nil && stack.prepareECHOuter != nil {
+			stack.prepareECHOuter(c, hello)
+		}
+		// [CLIENT STACK] SECTION END
 		// Overwrite the server name in the outer hello with the public facing
 		// name.
 		hello.serverName = string(ech.config.PublicName)
@@ -361,7 +391,12 @@ func (c *Conn) loadSession(hello *clientHelloMsg) (
 
 	// ticketSupported is a TLS 1.2 extension (as TLS 1.3 replaced tickets with PSK
 	// identities) and ECH requires and forces TLS 1.3.
-	hello.ticketSupported = true && !echInner
+	// [CLIENT STACK] SECTION: a stack controls whether to offer the TLS 1.2 ticket extension
+	// https://boringssl.googlesource.com/boringssl/+/7968531b8f882e3ab4c38fac8d8674231f40442e/ssl/extensions.cc#939 (ext_ticket_add_clienthello)
+	if hello.wire == nil {
+		hello.ticketSupported = true && !echInner
+	}
+	// [CLIENT STACK] SECTION END
 
 	if hello.supportedVersions[0] == VersionTLS13 {
 		// Require DHE on resumption as it guarantees forward secrecy against
@@ -509,6 +544,12 @@ func (c *Conn) pickTLSVersion(serverHello *serverHelloMsg) error {
 		peerVersion = serverHello.supportedVersion
 	}
 
+	// [CLIENT STACK] SECTION: select the peer version using the stack's legacy version rules
+	// https://boringssl.googlesource.com/boringssl/+/7968531b8f882e3ab4c38fac8d8674231f40442e/ssl/handshake_client.cc#197 (parse_server_version)
+	if stack := c.clientStack(); stack != nil && stack.peerVersion != nil {
+		peerVersion = stack.peerVersion(serverHello)
+	}
+	// [CLIENT STACK] SECTION END
 	vers, ok := c.config.mutualVersion(roleClient, c.quic != nil, []uint16{peerVersion})
 	if !ok {
 		c.sendAlert(alertProtocolVersion)
@@ -909,7 +950,10 @@ func (hs *clientHandshakeState) processServerHello() (bool, error) {
 	}
 
 	if err := checkALPN(hs.hello.alpnProtocols, hs.serverHello.alpnProtocol, false); err != nil {
-		c.sendAlert(alertUnsupportedExtension)
+		// [CLIENT STACK] SECTION: select the alert for a mismatched ALPN
+		// https://boringssl.googlesource.com/boringssl/+/7968531b8f882e3ab4c38fac8d8674231f40442e/ssl/extensions.cc#1404 (ext_alpn_parse_serverhello)
+		c.sendAlert(c.clientAlert(clientAlertInvalidALPN, alertUnsupportedExtension))
+		// [CLIENT STACK] SECTION END
 		return false, err
 	}
 	c.clientProtocol = hs.serverHello.alpnProtocol

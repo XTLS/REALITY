@@ -149,8 +149,11 @@ func parseECHConfigList(data []byte) ([]EchConfig, error) {
 	return configs, nil
 }
 
-func pickECHConfig(list []EchConfig) (*EchConfig, hpke.PublicKey, hpke.KDF, hpke.AEAD) {
+// [CLIENT STACK] SECTION: allow a stack to select supported ECH suites
+// https://boringssl.googlesource.com/boringssl/+/7968531b8f882e3ab4c38fac8d8674231f40442e/ssl/encrypted_client_hello.cc#622 (select_ech_cipher_suite)
+func pickECHConfig(list []EchConfig, stack *ClientStack) (*EchConfig, hpke.PublicKey, hpke.KDF, hpke.AEAD) {
 	for _, ec := range list {
+		// [CLIENT STACK] SECTION END
 		if !validDNSName(string(ec.PublicName)) {
 			continue
 		}
@@ -176,7 +179,14 @@ func pickECHConfig(list []EchConfig) (*EchConfig, hpke.PublicKey, hpke.KDF, hpke
 			// excessive.
 			continue
 		}
-		for _, cs := range ec.SymmetricCipherSuite {
+		// [CLIENT STACK] SECTION: apply the stack's KEM, KDF and AEAD preferences
+		// https://boringssl.googlesource.com/boringssl/+/7968531b8f882e3ab4c38fac8d8674231f40442e/ssl/encrypted_client_hello.cc#653 (ssl_select_ech_config)
+		suites := ec.SymmetricCipherSuite
+		if stack != nil && stack.echSuites != nil {
+			suites = stack.echSuites(ec)
+		}
+		for _, cs := range suites {
+			// [CLIENT STACK] SECTION END
 			// All of the supported AEADs and KDFs are fine, rather than
 			// imposing some sort of preference here, we just pick the first
 			// valid suite.

@@ -25,6 +25,9 @@ import (
 // A Conn represents a secured connection.
 // It implements the net.Conn interface.
 type Conn struct {
+	// [CLIENT STACK] SECTION: connection-local TLS client state
+	stackState clientStackState
+	// [CLIENT STACK] SECTION END
 	// [REALITY] SECTION: define var
 	AuthKey           []byte
 	ClientVer         [3]byte
@@ -787,7 +790,10 @@ func (c *Conn) readRecordOrCCS(expectChangeCipherSpec bool) error {
 			return c.in.setErrorLocked(c.sendAlert(alertUnexpectedMessage))
 		}
 		if len(data) != 2 {
-			return c.in.setErrorLocked(c.sendAlert(alertUnexpectedMessage))
+			// [CLIENT STACK] SECTION: choose the alert for malformed peer alerts
+			// https://boringssl.googlesource.com/boringssl/+/7968531b8f882e3ab4c38fac8d8674231f40442e/ssl/tls_record.cc#445 (tls_process_alert)
+			return c.in.setErrorLocked(c.sendAlert(c.clientAlert(clientAlertMalformedAlert, alertUnexpectedMessage)))
+			// [CLIENT STACK] SECTION END
 		}
 		if alert(data[1]) == alertCloseNotify {
 			return c.in.setErrorLocked(io.EOF)
@@ -990,6 +996,28 @@ func (c *Conn) readFromUntil(r io.Reader, n int) error {
 
 // sendAlertLocked sends a TLS alert message.
 func (c *Conn) sendAlertLocked(err alert) error {
+	// [CLIENT STACK] SECTION: dispatch a fatal client alert once, then close the stream
+	// https://boringssl.googlesource.com/boringssl/+/7968531b8f882e3ab4c38fac8d8674231f40442e/ssl/s3_pkt.cc#364 (tls_dispatch_alert)
+	// https://chromium.googlesource.com/chromium/src/+/refs/tags/159.0.8154.59/net/socket/ssl_client_socket_impl.cc#397 (SSLClientSocketImpl::Disconnect)
+	stack := c.clientStack()
+	if stack != nil {
+		if c.stackState.closing.Load() {
+			return c.out.err
+		}
+		err = c.clientAlert(clientAlertGeneral, err)
+		if stack.closeAfterAlert != nil && err != alertCloseNotify && err != alertNoRenegotiation {
+			_ = c.conn.SetWriteDeadline(time.Now().Add(time.Second))
+			defer func() {
+				_, _ = c.flush()
+				stack.closeAfterAlert(c)
+			}()
+		}
+		// https://boringssl.googlesource.com/boringssl/+/7968531b8f882e3ab4c38fac8d8674231f40442e/ssl/s3_pkt.cc#167 (do_tls_write)
+		if updateErr := c.flushClientKeyUpdateLocked(); updateErr != nil {
+			return c.out.setErrorLocked(updateErr)
+		}
+	}
+	// [CLIENT STACK] SECTION END
 	if c.quic != nil {
 		return c.out.setErrorLocked(&net.OpError{Op: "local error", Err: err})
 	}
@@ -1212,6 +1240,14 @@ func (c *Conn) writeHandshakeRecord(msg handshakeMessage, transcript transcriptH
 		transcript.Write(data)
 	}
 
+	// [CLIENT STACK] SECTION: buffer the client handshake flight starting with ALPS
+	// https://boringssl.googlesource.com/boringssl/+/7968531b8f882e3ab4c38fac8d8674231f40442e/ssl/s3_both.cc#93 (tls_add_message)
+	if len(data) > 0 && data[0] == typeEncryptedExtensions && c.clientStack() != nil {
+		c.out.handshakeBuf = append(c.out.handshakeBuf, data...)
+		return len(data), nil
+	}
+	// [CLIENT STACK] SECTION END
+
 	// [REALITY] SECTION: mimic recorded handshakeBuf
 	if c.out.handshakeBuf != nil && len(data) > 0 && data[0] != typeServerHello {
 		c.out.handshakeBuf = append(c.out.handshakeBuf, data...)
@@ -1290,9 +1326,23 @@ func (c *Conn) readHandshake(transcript transcriptHash) (any, error) {
 		maxHandshakeSize = maxHandshakeCertificateMsg
 	}
 
+	// [CLIENT STACK] SECTION: use the client stack's handshake message size limit
+	// https://boringssl.googlesource.com/boringssl/+/7968531b8f882e3ab4c38fac8d8674231f40442e/ssl/handshake.cc#135 (ssl_max_handshake_message_len)
+	stack := c.clientStack()
+	if stack != nil && stack.handshakeLimit != nil {
+		maxHandshakeSize = stack.handshakeLimit(c)
+	}
+	// [CLIENT STACK] SECTION END
 	n := int(data[1])<<16 | int(data[2])<<8 | int(data[3])
 	if n > maxHandshakeSize {
-		c.sendAlertLocked(alertInternalError)
+		// [CLIENT STACK] SECTION: dispatch oversized-message alerts through the locked client path
+		// https://boringssl.googlesource.com/boringssl/+/7968531b8f882e3ab4c38fac8d8674231f40442e/ssl/s3_both.cc#408 (tls_get_message, tls_open_handshake)
+		if stack != nil {
+			c.sendAlert(alertIllegalParameter)
+		} else {
+			c.sendAlertLocked(alertInternalError)
+		}
+		// [CLIENT STACK] SECTION END
 		return nil, c.in.setErrorLocked(fmt.Errorf("tls: handshake message of length %d bytes exceeds maximum of %d bytes", n, maxHandshakeSize))
 	}
 	if err := c.readHandshakeBytes(4 + n); err != nil {
@@ -1323,6 +1373,15 @@ func (c *Conn) unmarshalHandshakeMessage(data []byte, transcript transcriptHash)
 		} else {
 			m = new(certificateMsg)
 		}
+	// [CLIENT STACK] SECTION: recognize CompressedCertificate on the opted-in TLS 1.3 client
+	// https://boringssl.googlesource.com/boringssl/+/7968531b8f882e3ab4c38fac8d8674231f40442e/ssl/tls13_both.cc#111 (tls13_process_certificate)
+	case typeCompressedCertificate:
+		stack := c.clientStack()
+		if c.vers != VersionTLS13 || stack == nil || stack.decodeCertificate == nil {
+			return nil, c.in.setErrorLocked(c.sendAlert(alertUnexpectedMessage))
+		}
+		m = new(clientStackMessage)
+	// [CLIENT STACK] SECTION END
 	case typeCertificateRequest:
 		if c.vers == VersionTLS13 {
 			m = new(certificateRequestMsgTLS13)
@@ -1364,6 +1423,15 @@ func (c *Conn) unmarshalHandshakeMessage(data []byte, transcript transcriptHash)
 		return nil, c.in.setErrorLocked(c.sendAlert(alertDecodeError))
 	}
 
+	// [CLIENT STACK] SECTION: validate extensions using the client's offered wire features
+	// https://boringssl.googlesource.com/boringssl/+/7968531b8f882e3ab4c38fac8d8674231f40442e/ssl/extensions.cc#4686 (ssl_scan_serverhello_tlsext)
+	if stack := c.clientStack(); stack != nil && stack.validateMessage != nil {
+		if code, err := stack.validateMessage(c, m, data); err != nil {
+			c.sendAlert(code)
+			return nil, c.in.setErrorLocked(err)
+		}
+	}
+	// [CLIENT STACK] SECTION END
 	if transcript != nil {
 		transcript.Write(data)
 	}
@@ -1433,6 +1501,12 @@ func (c *Conn) Write(b []byte) (int, error) {
 		}
 	}
 
+	// [CLIENT STACK] SECTION: flush a queued KeyUpdate before application data
+	// https://boringssl.googlesource.com/boringssl/+/7968531b8f882e3ab4c38fac8d8674231f40442e/ssl/s3_pkt.cc#167 (do_tls_write)
+	if err := c.flushClientKeyUpdateLocked(); err != nil {
+		return 0, c.out.setErrorLocked(err)
+	}
+	// [CLIENT STACK] SECTION END
 	n, err := c.writeRecordLocked(recordTypeApplicationData, b)
 	return n + m, c.out.setErrorLocked(err)
 }
@@ -1494,8 +1568,21 @@ func (c *Conn) handlePostHandshakeMessage() error {
 		return err
 	}
 	c.retryCount++
+	// [CLIENT STACK] SECTION: apply the stack's consecutive KeyUpdate limit
+	// https://boringssl.googlesource.com/boringssl/+/7968531b8f882e3ab4c38fac8d8674231f40442e/ssl/tls13_both.cc#740 (tls13_post_handshake)
+	limit := c.MaxUselessRecords
+	if stack := c.clientStack(); stack != nil && stack.postHandshakeLimit != 0 {
+		limit = stack.postHandshakeLimit
+		if _, ok := msg.(*keyUpdateMsg); !ok {
+			c.retryCount = 0
+		}
+	}
+	// [CLIENT STACK] SECTION END
 	// [REALITY] SECTION: mimic recorded maxUselessRecords
-	if c.retryCount > c.MaxUselessRecords {
+	// [CLIENT STACK] SECTION: check the selected post-handshake limit
+	// https://boringssl.googlesource.com/boringssl/+/7968531b8f882e3ab4c38fac8d8674231f40442e/ssl/tls13_both.cc#740 (tls13_post_handshake)
+	if c.retryCount > limit {
+		// [CLIENT STACK] SECTION END
 		// [REALITY] SECTION END
 		c.sendAlert(alertUnexpectedMessage)
 		return c.in.setErrorLocked(errors.New("tls: too many non-advancing records"))
@@ -1526,6 +1613,12 @@ func (c *Conn) handleKeyUpdate(keyUpdate *keyUpdateMsg) error {
 		return c.in.setErrorLocked(c.sendAlert(alertInternalError))
 	}
 
+	// [CLIENT STACK] SECTION: rotate read keys and queue a single response
+	// https://boringssl.googlesource.com/boringssl/+/7968531b8f882e3ab4c38fac8d8674231f40442e/ssl/tls13_both.cc#680 (tls13_add_key_update, tls13_receive_key_update)
+	if stack := c.clientStack(); stack != nil && stack.deferKeyUpdate {
+		return c.handleClientKeyUpdate(cipherSuite, keyUpdate)
+	}
+	// [CLIENT STACK] SECTION END
 	if keyUpdate.updateRequested {
 		c.out.Lock()
 		defer c.out.Unlock()
@@ -1617,6 +1710,12 @@ func (c *Conn) Close() error {
 			break
 		}
 	}
+	// [CLIENT STACK] SECTION: allow a fatal alert's TCP shutdown to complete
+	// https://chromium.googlesource.com/chromium/src/+/refs/tags/159.0.8154.59/net/socket/ssl_client_socket_impl.cc#397 (SSLClientSocketImpl::Disconnect)
+	if c.stackState.closing.Load() {
+		return nil
+	}
+	// [CLIENT STACK] SECTION END
 	if x != 0 {
 		// io.Writer and io.Closer should not be used concurrently.
 		// If Close is called while a Write is currently in-flight,
@@ -1629,6 +1728,12 @@ func (c *Conn) Close() error {
 
 	var alertErr error
 	if c.isHandshakeComplete.Load() {
+		// [CLIENT STACK] SECTION: close the stream using the stack's disconnect behavior
+		// https://chromium.googlesource.com/chromium/src/+/refs/tags/159.0.8154.59/net/socket/ssl_client_socket_impl.cc#397 (SSLClientSocketImpl::Disconnect)
+		if stack := c.clientStack(); stack != nil && stack.close != nil {
+			return stack.close(c)
+		}
+		// [CLIENT STACK] SECTION END
 		if err := c.closeNotify(); err != nil {
 			alertErr = fmt.Errorf("tls: failed to send closeNotify alert (but connection was closed anyway): %w", err)
 		}
